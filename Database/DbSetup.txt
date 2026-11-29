@@ -1,0 +1,82 @@
+using System;
+using System.Data.SqlClient;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
+
+// Console helper: creates LibraryDb and writes the chosen server into App.config.
+// Compiled on the fly by setup-db.bat; excluded from the app build.
+// Arguments: server auth user pass root
+internal static class DbSetup
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length < 5)
+        {
+            Console.WriteLine("[ERROR] Usage: dbsetup.exe server auth user pass root");
+            return 1;
+        }
+        string server = args[0], auth = args[1], user = args[2], pass = args[3], root = args[4];
+        try
+        {
+            string authPart = auth == "2"
+                ? "User Id=" + user + ";Password=" + pass + ";"
+                : "Integrated Security=True;";
+            string cs = "Data Source=" + server + ";Initial Catalog=LibraryDb;" + authPart;
+            string master = "Data Source=" + server + ";Initial Catalog=master;" + authPart;
+
+            string sqlPath = Path.Combine(root, @"Database\LibraryDb.sql");
+            byte[] bytes = File.ReadAllBytes(sqlPath);
+            string sql;
+            // SQL file may be UTF-8 or ANSI on college PCs: strict UTF-8 first, fallback ANSI.
+            try { sql = new UTF8Encoding(false, true).GetString(bytes); }
+            catch (DecoderFallbackException) { sql = Encoding.Default.GetString(bytes); }
+
+            // SqlConnection does not understand GO: split into batches like SSMS does.
+            string[] batches = Regex.Split(sql, @"(?im)^[ \t]*GO[ \t]*\r?$");
+            using (var conn = new SqlConnection(master))
+            {
+                conn.Open();
+                foreach (string b in batches)
+                {
+                    if (b.Trim().Length == 0) continue;
+                    using (var cmd = new SqlCommand(b, conn))
+                    {
+                        cmd.CommandTimeout = 120;
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+            }
+            Console.WriteLine("[OK] LibraryDb created/verified on " + server);
+
+            string cfgPath = Path.Combine(root, "App.config");
+            var doc = new XmlDocument();
+            doc.Load(cfgPath);
+            XmlNode add = doc.SelectSingleNode("//connectionStrings/add[@name='LibraryDb']");
+            if (add == null)
+                throw new InvalidOperationException("App.config: no connectionStrings/add named LibraryDb.");
+            add.Attributes["connectionString"].Value = cs;
+            doc.Save(cfgPath);
+            Console.WriteLine("[OK] App.config connection string updated");
+
+            string[] targets = { @"bin\Release\LibraryApp.exe.config", @"bin\Debug\LibraryApp.exe.config" };
+            foreach (string t in targets)
+            {
+                string f = Path.Combine(root, t);
+                if (File.Exists(f))
+                {
+                    File.Copy(cfgPath, f, true);
+                    Console.WriteLine("[OK] " + t + " updated");
+                }
+            }
+            Console.WriteLine("Now run bin\\Release\\LibraryApp.exe - the admin creation form appears.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("[ERROR] " + ex.Message);
+            return 1;
+        }
+    }
+}

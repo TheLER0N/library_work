@@ -1,0 +1,134 @@
+using System;
+using System.Data;
+using System.Data.SqlClient;
+using System.IO;
+using System.Xml;
+using LibraryApp.Security;
+
+// Console helper: list users, reset password, change login.
+// Connection string is taken from App.config - the same one the app uses.
+// Arguments: root
+internal static class AccManage
+{
+    private static string Cs;
+
+    private static int Main(string[] args)
+    {
+        if (args.Length < 1) { Console.WriteLine("[ERROR] Usage: accman.exe root"); return 1; }
+        try
+        {
+            var doc = new XmlDocument();
+            doc.Load(Path.Combine(args[0], "App.config"));
+            XmlNode add = doc.SelectSingleNode("//connectionStrings/add[@name='LibraryDb']");
+            if (add == null) throw new InvalidOperationException("App.config: no LibraryDb connection string.");
+            Cs = add.Attributes["connectionString"].Value;
+        }
+        catch (Exception ex) { Console.WriteLine("[ERROR] " + ex.Message); return 1; }
+
+        while (true)
+        {
+            Console.WriteLine();
+            Console.WriteLine("1 - list users");
+            Console.WriteLine("2 - reset password");
+            Console.WriteLine("3 - change login");
+            Console.WriteLine("0 - exit");
+            string ch = Read("Choice: ").Trim();
+            if (ch == "0") return 0;
+            try
+            {
+                if (ch == "1") List();
+                else if (ch == "2") ResetPassword();
+                else if (ch == "3") ChangeLogin();
+                else Console.WriteLine("Unknown choice.");
+            }
+            catch (Exception ex) { Console.WriteLine("[ERROR] " + ex.Message); }
+        }
+    }
+
+    private static string Read(string prompt)
+    {
+        Console.Write(prompt);
+        string s = Console.ReadLine();
+        return s ?? "";
+    }
+
+    // Accepts a number (Id) or a login: adds @key parameter, returns the WHERE part.
+    private static string KeyWhere(string input, SqlCommand cmd)
+    {
+        int id;
+        if (int.TryParse(input, out id))
+        {
+            cmd.Parameters.Add("@key", SqlDbType.Int).Value = id;
+            return "Id = @key";
+        }
+        cmd.Parameters.Add("@key", SqlDbType.NVarChar, 50).Value = input;
+        return "Login = @key";
+    }
+
+    private static void List()
+    {
+        using (var c = new SqlConnection(Cs))
+        using (var cmd = new SqlCommand("SELECT Id, Login, Role, FullName FROM Users ORDER BY Id", c))
+        {
+            c.Open();
+            using (var r = cmd.ExecuteReader())
+            {
+                bool any = false;
+                while (r.Read())
+                {
+                    any = true;
+                    Console.WriteLine(string.Format("  Id={0}  Login={1}  Role={2}  Name={3}",
+                        r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+                }
+                if (!any) Console.WriteLine("  No users yet.");
+            }
+        }
+    }
+
+    private static void ResetPassword()
+    {
+        string key = Read("User Id or login: ").Trim();
+        if (key.Length == 0) { Console.WriteLine("Empty input."); return; }
+        string pwd = Read("New password (6+ chars): ");
+        if (pwd.Length < 6) { Console.WriteLine("Password too short."); return; }
+        // Тот же PBKDF2, что и в приложении: хеш совпадёт с проверкой при входе.
+        string salt;
+        string hash = PasswordHasher.Hash(pwd, out salt);
+        using (var c = new SqlConnection(Cs))
+        using (var cmd = new SqlCommand())
+        {
+            cmd.Connection = c;
+            string where = KeyWhere(key, cmd);
+            cmd.CommandText = "UPDATE Users SET PasswordHash=@h, Salt=@s WHERE " + where;
+            cmd.Parameters.Add("@h", SqlDbType.NVarChar, 128).Value = hash;
+            cmd.Parameters.Add("@s", SqlDbType.NVarChar, 64).Value = salt;
+            c.Open();
+            Console.WriteLine(cmd.ExecuteNonQuery() > 0 ? "[OK] Password updated." : "[ERROR] User not found.");
+        }
+    }
+
+    private static void ChangeLogin()
+    {
+        string key = Read("User Id or login: ").Trim();
+        if (key.Length == 0) { Console.WriteLine("Empty input."); return; }
+        string login = Read("New login: ").Trim();
+        if (login.Length < 3) { Console.WriteLine("Login too short (3+)."); return; }
+        using (var c = new SqlConnection(Cs))
+        using (var cmd = new SqlCommand())
+        {
+            cmd.Connection = c;
+            string where = KeyWhere(key, cmd);
+            cmd.CommandText = "UPDATE Users SET Login=@l WHERE " + where;
+            cmd.Parameters.Add("@l", SqlDbType.NVarChar, 50).Value = login;
+            c.Open();
+            try
+            {
+                Console.WriteLine(cmd.ExecuteNonQuery() > 0 ? "[OK] Login updated." : "[ERROR] User not found.");
+            }
+            catch (SqlException ex) when (ex.Number == 2601 || ex.Number == 2627)
+            {
+                Console.WriteLine("[ERROR] Login already taken.");
+            }
+        }
+    }
+}
